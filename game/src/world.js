@@ -1,280 +1,333 @@
-// The race with no pixels in it: four cars, arcade handling, three computer
-// rivals, laps, live places and clocks. One call to advance() moves everything
-// a single fixed tick and reports what happened as flags, so the caller can
-// ring a bell or flip a screen without this file knowing screens exist.
+// The race itself: handling, computer rivals, laps, places and clocks.
+//
+// A car is a point with a heading and a speed. Each tick it steers, speeds
+// up or slows down, moves, and is then asked where it is on the loop: too
+// far sideways and the grass drags it, further still and the wall slides it
+// back along the loop instead of ever letting it stick. Laps are counted
+// from distance travelled along the loop, so a shortcut across the grass
+// never counts and a spin never loses a lap.
 
-import { DRIVERS, GRID_OFFSET, HANDLING, TOTAL_LAPS } from './config.js';
-import { LOOP, closestSample, sampleHeading } from './track.js';
+import {
+  TICK, LAPS, DRIVERS, GRID, TRACK_HALF, KERB, RUNOFF, CAR_RADIUS,
+  TOP_SPEED, GRASS_TOP, ACCEL, BRAKE, REVERSE_TOP, STEER_RATE,
+  DRAG, GRASS_DRAG, AI_LOOKAHEAD_MIN, AI_LOOKAHEAD_MAX, AI_PACE_MIN,
+  AI_PACE_MAX, RUBBER_BAND, RUBBER_RANGE,
+} from './config.js';
+import { makeTrack } from './track.js';
+import { makeDice } from './random.js';
 
-export const FLAG_LAP = 1;
-export const FLAG_DONE = 2;
+const COUNTDOWN = 3; // seconds of lights before GO
 
-// The start line runs through sample 0; a car's signed distance from it tells
-// which side of the line it is on, which is how a lap is spotted.
-const lineAngle = sampleHeading(0);
-const lineX = Math.cos(lineAngle);
-const lineY = Math.sin(lineAngle);
-
-function lineSide(x, y) {
-  return (x - LOOP.points[0][0]) * lineX + (y - LOOP.points[0][1]) * lineY;
+function wrapAngle(a) {
+  while (a > Math.PI) a -= 2 * Math.PI;
+  while (a < -Math.PI) a += 2 * Math.PI;
+  return a;
 }
 
-const TOUCH_RADIUS = 18;
-
-function wrapAngle(d) {
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
-  return d;
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-function clampTo(value, low, high) {
-  return Math.min(high, Math.max(low, value));
-}
+export function makeRace(seed) {
+  const track = makeTrack();
+  const dice = makeDice(seed);
 
-export function makeRace(dice) {
-  const cars = DRIVERS.map((driver) => ({
-    driver,
-    // Each rival picks its own look-ahead: how far into a corner it aims.
-    aim: driver.robot ? 8 + Math.floor(dice() * 5) : 10,
-    beforeLine: 0,
-    x: 0,
-    y: 0,
-    heading: 0,
-    speed: 0,
-    sample: 0,
-    unwound: 0,
-    progress: 0,
-    lap: 1,
-    lapBegan: 0,
-    lapLog: [],
-    quickestLap: 0,
-    done: false,
-    doneAt: 0,
-    doneSpeed: 0,
-    place: 1,
-    offRoad: false,
-    steerSeen: 0,
+  // Roll each rival's personality once, from the race seed: how far ahead
+  // on the loop it aims, and how close to flat-out it drives. The same seed
+  // always races the same way.
+  const minds = DRIVERS.map((driver) => ({
+    lookahead: AI_LOOKAHEAD_MIN + dice() * (AI_LOOKAHEAD_MAX - AI_LOOKAHEAD_MIN),
+    pace: AI_PACE_MIN + dice() * (AI_PACE_MAX - AI_PACE_MIN),
+    wobble: dice() * Math.PI * 2,
   }));
-  const race = { cars, clock: 0, allDone: false, player: cars[0] };
 
-  function gridUp() {
+  // The public timing state: the clock, who has finished, and in what
+  // order. The staged screenshots read `allDone` off this object.
+  const race = {
+    time: 0,
+    allDone: false,
+    results: [],
+    playerFinished: false,
+    bestLap: null,
+  };
+
+  const cars = [];
+  let aiCount = 0;
+  for (let i = 0; i < DRIVERS.length; i += 1) cars.push(makeCar(DRIVERS[i], i));
+
+  function makeCar(driver, i) {
+    // Rivals take the front slots, the player the last one.
+    const slot = driver.player ? GRID[GRID.length - 1] : GRID[aiCount];
+    if (!driver.player) aiCount += 1;
+    const spot = track.pointAt(-slot.back);
+    const nx = -Math.sin(spot.angle);
+    const ny = Math.cos(spot.angle);
+    const mind = minds[i];
+    return {
+      driver,
+      x: spot.x + nx * slot.side,
+      y: spot.y + ny * slot.side,
+      heading: spot.angle,
+      speed: 0,
+      progress: -slot.back,
+      prevAlong: (spot.along + track.length) % track.length,
+      lap: 0,
+      lapStart: 0,
+      lapTimes: [],
+      bestLap: null,
+      finished: false,
+      finishTime: null,
+      place: i + 1,
+      onGrass: false,
+      scraping: false,
+      lastIndex: spot.index,
+      // The hero car takes the longest lookahead as well as full pace: it
+      // reads the corner earliest and holds the smoothest line. (It also
+      // dodges a quirk of the seeded dice, whose first roll off a small
+      // seed lands near zero — a rival drawn from that roll would always
+      // be the worst cornering car on the grid.)
+      lookahead: driver.player ? AI_LOOKAHEAD_MAX : mind.lookahead,
+      // The player's autopilot — used for the staged screenshots and for a
+      // finished car still circulating — always runs at full pace, so the
+      // hero car is never the slowest thing on the grid.
+      pace: driver.player ? 1.0 : mind.pace,
+      wobble: mind.wobble,
+    };
+  }
+
+  function reset() {
+    aiCount = 0;
     for (let i = 0; i < cars.length; i += 1) {
-      const car = cars[i];
-      const row = Math.floor(i / 2);
-      const side = i % 2 === 0 ? -1 : 1;
-      const sample = (((LOOP.count - GRID_OFFSET - row * 4) % LOOP.count) + LOOP.count) % LOOP.count;
-      const spot = LOOP.points[sample];
-      const heading = sampleHeading(sample);
-      const nx = Math.cos(heading + Math.PI / 2);
-      const ny = Math.sin(heading + Math.PI / 2);
-      car.x = spot[0] + nx * side * 26;
-      car.y = spot[1] + ny * side * 26;
-      car.heading = heading;
-      car.speed = 0;
-      car.sample = sample;
-      car.unwound = sample - LOOP.count;
-      car.progress = car.unwound * LOOP.step;
-      car.steerSeen = 0;
-      car.lap = 1;
-      car.lapBegan = 0;
-      car.lapLog = [];
-      car.quickestLap = 0;
-      car.done = false;
-      car.doneAt = 0;
-      car.doneSpeed = 0;
-      car.place = i + 1;
-      car.offRoad = false;
+      cars[i] = makeCar(DRIVERS[i], i);
     }
-    race.clock = 0;
+    race.time = 0;
     race.allDone = false;
+    race.results = [];
+    race.playerFinished = false;
+    race.bestLap = null;
+    api.phase = 'countdown';
+    api.countdown = COUNTDOWN;
+    api.paused = false;
+    api.newBest = false;
   }
 
-  // How much the road turns over the next dozen samples.
-  function bendAhead(sample) {
-    return Math.abs(wrapAngle(sampleHeading((sample + 12) % LOOP.count) - sampleHeading(sample)));
+  // Rank the field: finished cars first, in the order they crossed the
+  // line, then the rest by distance travelled along the loop.
+  function positions() {
+    const ranked = [...cars].sort((a, b) => {
+      if (a.finished && b.finished) return a.finishTime - b.finishTime;
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return b.progress - a.progress;
+    });
+    ranked.forEach((car, i) => { car.place = i + 1; });
+    return ranked;
   }
 
-  // One rival's steering and pedal for this tick.
-  function robotDrive(car, playerProgress) {
-    const aimAt = LOOP.points[(car.sample + car.aim) % LOOP.count];
-    const wanted = Math.atan2(aimAt[1] - car.y, aimAt[0] - car.x);
-    const error = wrapAngle(wanted - car.heading);
-    const steer = clampTo(error * 2.4, -1, 1);
-    let cruise = HANDLING.topSpeed * car.driver.pace;
-    const bend = bendAhead(car.sample);
-    if (bend > 0.45) cruise *= 0.62;
-    else if (bend > 0.25) cruise *= 0.82;
-    // Rubber-banding: a rival far ahead eases off, one left behind pushes on,
-    // so the pack never strings out across the whole lap.
-    if (playerProgress !== null) {
-      const gap = car.progress - playerProgress;
-      if (gap > 220) cruise *= 0.94;
-      else if (gap < -220) cruise *= 1.05;
+  function player() {
+    return cars[0];
+  }
+
+  // One physics tick. `controls` is the keyboard/touch state, or null when
+  // nobody is driving. `autoPlayer` steers the player's car with the same
+  // brain the rivals use — for the staged screenshots, and for a car that
+  // has finished while the rest of the field is still racing. `demo` runs
+  // the whole field as a circulating demo behind the title card: no clock,
+  // no laps, no finish.
+  function step(dt, controls, autoPlayer, demo) {
+    if (demo) {
+      for (const car of cars) {
+        driveAi(car, dt, cars[0].progress);
+        if (car.progress >= track.length) {
+          car.progress -= track.length;
+          car.prevAlong = (car.prevAlong + track.length) % track.length;
+        }
+      }
+      collide();
+      positions();
+      return;
     }
-    let pedal = 1;
-    if (Math.abs(error) > 0.6) pedal = 0.3;
-    else if (car.speed > cruise) pedal = 0;
-    return { steer, throttle: pedal };
+
+    if (api.phase === 'countdown') {
+      api.countdown -= dt;
+      if (api.countdown <= 0) {
+        api.phase = 'racing';
+        api.countdown = 0;
+      }
+      return;
+    }
+    if (api.phase === 'done') return;
+
+    race.time += dt;
+    for (const car of cars) {
+      if (car.finished) {
+        driveAi(car, dt, cars[0].progress);
+      } else if (car.driver.player && !autoPlayer) {
+        drivePlayer(car, controls, dt);
+      } else {
+        driveAi(car, dt, cars[0].progress);
+      }
+      bookLap(car, dt);
+    }
+    collide();
+    positions();
+
+    if (cars.every((car) => car.finished)) {
+      api.phase = 'done';
+      race.allDone = true;
+    }
   }
 
-  function moveCar(car, drive, dt) {
-    const ceiling = car.offRoad ? HANDLING.offroadSpeed : HANDLING.topSpeed;
-    const coast = car.offRoad ? HANDLING.grassCoast : HANDLING.coast;
-
-    if (drive.throttle > 0) car.speed += HANDLING.throttle * drive.throttle * dt;
-    else if (drive.throttle < 0) {
-      if (car.speed > 5) car.speed -= HANDLING.braking * dt;
-      else car.speed -= HANDLING.throttle * 0.7 * dt;
+  // The human: steering that bites harder the faster the car goes, gas,
+  // brake, and reverse when already stopped or rolling backwards.
+  function drivePlayer(car, controls, dt) {
+    if (!controls) {
+      driveAi(car, dt, car.progress);
+      return;
     }
-    car.speed -= car.speed * coast * dt;
-    car.speed = clampTo(car.speed, -HANDLING.reverseTop, ceiling);
+    applyDrive(car, controls.steer(), controls.pedal(), dt);
+  }
 
-    const bite = clampTo(Math.abs(car.speed) / HANDLING.topSpeed, 0.3, 1);
-    car.heading += drive.steer * HANDLING.steerRate * bite * dt * (car.speed >= 0 ? 1 : -1);
-    car.steerSeen = drive.steer;
+  // A rival: aim at a point a little way ahead on the loop, brake for the
+  // bend it can see coming, and stretch or ease off so the pack stays
+  // within shouting distance of the player.
+  function driveAi(car, dt, refProgress) {
+    const wobble = 1 + 0.07 * Math.sin(race.time * 0.7 + car.wobble);
+    const aim = track.pointAt(car.progress + car.lookahead * wobble);
+    const want = Math.atan2(aim.y - car.y, aim.x - car.x);
+    const steer = clamp(wrapAngle(want - car.heading) * 2.2, -1, 1);
+
+    const bend = Math.abs(track.turnAhead(car.lastIndex, 12));
+    const corner = clamp(1 - bend * 0.85, 0.52, 1);
+    let target = TOP_SPEED * car.pace * corner;
+    const gap = refProgress - car.progress;
+    if (gap > RUBBER_RANGE) target *= 1 + RUBBER_BAND;
+    else if (gap < -RUBBER_RANGE) target *= 1 - RUBBER_BAND;
+
+    let pedal = 0;
+    if (car.speed < target) pedal = 1;
+    else if (car.speed > target + 25) pedal = -1;
+    applyDrive(car, steer, pedal, dt);
+  }
+
+  // Steering, pedals and the loop itself, shared by the human and the
+  // rivals so nobody gets physics the other cannot have.
+  function applyDrive(car, steer, pedal, dt) {
+    const bite = clamp(Math.abs(car.speed) / 120, 0.12, 1);
+    car.heading += steer * STEER_RATE * bite * dt * (car.speed >= 0 ? 1 : -1);
+
+    const top = car.onGrass ? GRASS_TOP : TOP_SPEED;
+    if (pedal > 0) {
+      car.speed += (car.speed < 0 ? BRAKE : ACCEL) * dt;
+    } else if (pedal < 0) {
+      car.speed -= (car.speed > 0 ? BRAKE : ACCEL * 0.6) * dt;
+    } else {
+      car.speed -= car.speed * DRAG * dt;
+    }
+    if (car.onGrass) car.speed -= car.speed * GRASS_DRAG * dt;
+    if (car.speed > top) car.speed += (top - car.speed) * Math.min(1, 2.5 * dt);
+    if (car.speed < -REVERSE_TOP) car.speed = -REVERSE_TOP;
 
     car.x += Math.cos(car.heading) * car.speed * dt;
     car.y += Math.sin(car.heading) * car.speed * dt;
 
-    // The run-off: past the kerb a car slides along the edge instead of
-    // sticking to it. The part of its motion pointing out of the track is
-    // thrown away; the part along the road is kept, with a small scrape cost.
-    const after = closestSample(car.x, car.y);
-    const edge = LOOP.half + 30;
-    if (after.distance > edge) {
-      const p = LOOP.points[after.index];
-      let nx = car.x - p[0];
-      let ny = car.y - p[1];
-      const d = Math.hypot(nx, ny) || 1;
-      nx /= d;
-      ny /= d;
-      car.x = p[0] + nx * edge;
-      car.y = p[1] + ny * edge;
-      const vx = Math.cos(car.heading) * car.speed;
-      const vy = Math.sin(car.heading) * car.speed;
-      const outward = vx * nx + vy * ny;
-      if (outward > 0) {
-        const sx = vx - outward * nx;
-        const sy = vy - outward * ny;
-        const along = Math.hypot(sx, sy);
-        car.speed = (sx * Math.cos(car.heading) + sy * Math.sin(car.heading)) * 0.92;
-        if (car.speed > 0 && along > 1) {
-          let slide = Math.atan2(sy, sx);
-          // The wall guides a car forward along the race direction, never back.
-          const tangent = sampleHeading(after.index);
-          if (Math.abs(wrapAngle(slide - tangent)) > Math.PI / 2) slide = tangent;
-          car.heading = slide;
-        }
-      } else {
-        car.speed *= 0.92;
-      }
+    // Where the car is on the loop, and what the loop does about it.
+    const near = track.nearest(car.x, car.y, car.lastIndex);
+    car.lastIndex = near.index;
+    const wall = TRACK_HALF + KERB + RUNOFF - CAR_RADIUS;
+    car.onGrass = Math.abs(near.lateral) > TRACK_HALF + KERB - 4;
+    car.scraping = Math.abs(near.lateral) > wall - 2;
+    if (Math.abs(near.lateral) > wall) {
+      // Pin the car to the wall and throw away the part of its velocity
+      // that points into it, so it slides along instead of sticking.
+      const side = Math.sign(near.lateral);
+      car.x = near.px + -Math.sin(near.angle) * side * wall;
+      car.y = near.py + Math.cos(near.angle) * side * wall;
+      const alongSpeed = car.speed * Math.cos(car.heading - near.angle);
+      car.heading = near.angle + (alongSpeed < 0 ? Math.PI : 0);
+      car.speed = alongSpeed * (1 - 0.35 * dt);
     }
+
+    // Distance travelled along the loop, unwrapped across the line, and
+    // kept on the car so the lap booker can place a crossing inside a tick.
+    let delta = near.along - car.prevAlong;
+    if (delta < -track.length / 2) delta += track.length;
+    else if (delta > track.length / 2) delta -= track.length;
+    car.progress += delta;
+    car._delta = delta;
+    car.prevAlong = near.along;
   }
 
-  // After bumping, re-measure each car: nearest sample, laps unwound, and the
-  // projection inside the sample that separates close live places.
-  function measure(car) {
-    const near = closestSample(car.x, car.y);
-    const next = near.index;
-    car.offRoad = near.distance > LOOP.half;
-    let shift = next - car.sample;
-    if (shift > LOOP.count / 2) shift -= LOOP.count;
-    if (shift < -LOOP.count / 2) shift += LOOP.count;
-    car.sample = next;
-    car.unwound += shift;
-    const spot = LOOP.points[next];
-    const heading = sampleHeading(next);
-    const along = (car.x - spot[0]) * Math.cos(heading) + (car.y - spot[1]) * Math.sin(heading);
-    car.progress = car.unwound * LOOP.step + along;
-  }
-
-  function shoveCars() {
+  // Car-to-car bumps: push the pair apart and take a little speed off both.
+  function collide() {
     for (let i = 0; i < cars.length; i += 1) {
-      for (let k = i + 1; k < cars.length; k += 1) {
+      for (let j = i + 1; j < cars.length; j += 1) {
         const a = cars[i];
-        const b = cars[k];
-        if (a.done || b.done) continue;
+        const b = cars[j];
         const dx = b.x - a.x;
         const dy = b.y - a.y;
-        const d = Math.hypot(dx, dy);
-        const minGap = TOUCH_RADIUS * 2;
-        if (d < minGap) {
-          const push = (minGap - d) / 2;
-          const nx = d > 0 ? dx / d : -Math.sin(a.heading);
-          const ny = d > 0 ? dy / d : Math.cos(a.heading);
-          a.x -= nx * push;
-          a.y -= ny * push;
-          b.x += nx * push;
-          b.y += ny * push;
-          a.speed *= 0.985;
-          b.speed *= 0.985;
-        }
+        const dist = Math.hypot(dx, dy);
+        const min = CAR_RADIUS * 2;
+        if (dist >= min || dist < 0.01) continue;
+        const push = (min - dist) / 2;
+        const ux = dx / dist;
+        const uy = dy / dist;
+        a.x -= ux * push;
+        a.y -= uy * push;
+        b.x += ux * push;
+        b.y += uy * push;
+        a.speed *= 0.985;
+        b.speed *= 0.985;
       }
     }
   }
 
-  function placeCars() {
-    const order = [...cars].sort((a, b) => {
-      if (a.done && b.done) return a.doneAt - b.doneAt;
-      if (a.done) return -1;
-      if (b.done) return 1;
-      return b.progress - a.progress;
-    });
-    for (let i = 0; i < order.length; i += 1) order[i].place = i + 1;
+  // Laps and the finish, from forward crossings of the line only: reversing
+  // back over it never counts, and a crossing mid-tick is timed by the
+  // fraction of the tick it took, so close finishes are decided fairly.
+  // The first crossing starts lap 1's clock; each later crossing closes a
+  // lap, and the crossing past the third lap is the finish.
+  function bookLap(car, dt) {
+    if (car.finished) return;
+    const lapNow = Math.floor(car.progress / track.length) + 1;
+    if (lapNow <= car.lap) return;
+    const boundary = (lapNow - 1) * track.length;
+    const before = car.progress - (car._delta || 0);
+    const frac = car.progress > before
+      ? clamp((boundary - before) / (car.progress - before), 0, 1)
+      : 1;
+    const crossTime = race.time - dt + frac * dt;
+    if (lapNow === 1) {
+      car.lapStart = crossTime;
+      car.lap = 1;
+      return;
+    }
+    const lapTime = crossTime - car.lapStart;
+    car.lapTimes.push(lapTime);
+    if (car.bestLap === null || lapTime < car.bestLap) car.bestLap = lapTime;
+    car.lapStart = crossTime;
+    car.lap = lapNow;
+    if (lapNow > LAPS) {
+      car.finished = true;
+      car.finishTime = crossTime;
+      race.results.push({ driver: car.driver, time: crossTime });
+      if (car.driver.player) race.playerFinished = true;
+      if (race.bestLap === null || car.bestLap < race.bestLap) race.bestLap = car.bestLap;
+    }
   }
 
-  function crossLine(car, dt) {
-    // Only the next whole lap counts. The segment travelled this tick is cut
-    // against the painted line, so close finishes get distinct timestamps.
-    if (car.done || Math.abs(car.unwound - car.lap * LOOP.count) > 3) return 0;
-    const before = car.beforeLine;
-    const after = lineSide(car.x, car.y);
-    if (before >= 0 || after < 0) return 0;
-    const crossing = race.clock - dt + dt * (-before / (after - before));
-    const lapTime = crossing - car.lapBegan;
-    car.lapLog.push(lapTime);
-    if (car.quickestLap === 0 || lapTime < car.quickestLap) car.quickestLap = lapTime;
-    if (car.lap === TOTAL_LAPS) {
-      car.done = true;
-      car.doneAt = crossing;
-      car.doneSpeed = car.speed;
-      return car === race.player ? FLAG_DONE : 0;
-    }
-    car.lap += 1;
-    car.lapBegan = crossing;
-    return car === race.player ? FLAG_LAP : 0;
-  }
-
-  // One fixed tick. `playerDrive` steers the player's car (null hands it to
-  // the autopilot, as the screenshot scenes do). With `racing` off the clock
-  // stands still and the cars circulate as a demo; with `demo` on every car
-  // is autopiloted, as on the title screen.
-  function advance(dt, playerDrive, racing, demo) {
-    if (racing && race.allDone) return 0;
-    let flags = 0;
-    if (racing) race.clock += dt;
-    const playerProgress = demo || race.player.done ? null : race.player.progress;
-    for (let i = 0; i < cars.length; i += 1) {
-      const car = cars[i];
-      car.beforeLine = lineSide(car.x, car.y);
-      const drive = car.driver.robot || demo || car.done
-        ? robotDrive(car, playerProgress)
-        : playerDrive === null
-          ? robotDrive(car, null)
-          : playerDrive;
-      moveCar(car, drive, dt);
-    }
-    shoveCars();
-    // Laps only count in a real race; in demo mode the cars just circulate.
-    for (const car of cars) {
-      measure(car);
-      if (racing) flags |= crossLine(car, dt);
-    }
-    if (racing) race.allDone = cars.every((car) => car.done);
-    placeCars();
-    return flags;
-  }
-
-  gridUp();
-  return { race, reset: gridUp, step: advance };
+  const api = {
+    track,
+    cars,
+    race,
+    phase: 'countdown',
+    countdown: COUNTDOWN,
+    paused: false,
+    newBest: false,
+    reset,
+    step,
+    positions,
+    player,
+  };
+  return api;
 }

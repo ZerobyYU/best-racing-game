@@ -1,49 +1,31 @@
-// Painting only: race state and a screen name in, pixels out. The 1280x720
-// arena is fitted to the window and centred, the border filled with the
-// surround colour. The whole loop stays in view at all times, so a single
-// frame reads as a race: striped lawn, kerbs, the chequered line, the stand,
-// four cars, and a HUD carrying lap, place, speed and clocks.
+// All painting: the loop, the cars, the HUD, the cards.
+//
+// The camera never moves — the whole loop is always on screen — so this file
+// is one big draw of a fixed 1280x720 scene, which main.js scales to fit the
+// window. Draw order is the depth order: grass, infield, water and sand,
+// trees, the loop itself, the stand, the cars, then the interface.
 
-import { ARENA, DRIVERS, HANDLING, PAINT, TOTAL_LAPS, TYPEFACE } from './config.js';
-import { LOOP, closestSample, sampleHeading } from './track.js';
-import { makeDice } from './random.js';
+import {
+  VIEW_W, VIEW_H, LAPS, PALETTE, STAND, POND, SAND, TREES, MINIMAP,
+  TRACK_HALF, KERB, CAR_LENGTH, CAR_WIDTH, KMH,
+} from './config.js';
 
 export const VIEW_TITLE = 'title';
-export const VIEW_LIGHTS = 'lights';
 export const VIEW_RACE = 'race';
-export const VIEW_PAUSED = 'paused';
 export const VIEW_RESULTS = 'results';
 
-const PLACE_WORDS = ['1st', '2nd', '3rd', '4th'];
-
-// Scenery laid out once from a fixed seed, so every visit looks the same.
-function layOutScenery() {
-  const dice = makeDice(20261203);
-  const trees = [];
-  let tries = 0;
-  while (trees.length < 34 && tries < 700) {
-    tries += 1;
-    const x = 30 + dice() * (ARENA.width - 60);
-    const y = 30 + dice() * (ARENA.height - 60);
-    if (closestSample(x, y).distance < LOOP.half + 52) continue;
-    if (((x - 690) / 115) ** 2 + ((y - 420) / 82) ** 2 < 1) continue;
-    if (x > 540 && x < 800 && y > 180 && y < 260) continue;
-    if (trees.some((t) => Math.hypot(t.x - x, t.y - y) < 46)) continue;
-    trees.push({ x, y, r: 13 + dice() * 9 });
-  }
-  return { trees };
-}
-const SCENERY = layOutScenery();
-
-function clockText(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '--:--.--';
-  const hundredths = Math.round(seconds * 100);
-  const m = Math.floor(hundredths / 6000);
-  const s = (hundredths % 6000) / 100;
-  return `${m}:${s.toFixed(2).padStart(5, '0')}`;
+export function fmtTime(s) {
+  if (s === null || s === undefined || !Number.isFinite(s)) return '--:--.--';
+  const m = Math.floor(s / 60);
+  const sec = s - m * 60;
+  return `${m}:${sec < 10 ? '0' : ''}${sec.toFixed(2)}`;
 }
 
-function softRect(ctx, x, y, w, h, r) {
+export function fmtPlace(n) {
+  return n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
   ctx.moveTo(x + r, y);
   ctx.arcTo(x + w, y, x + w, y + h, r);
@@ -53,348 +35,377 @@ function softRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-export function makePainter(canvas) {
-  const ctx = canvas.getContext('2d');
-  const backdrop = document.createElement('canvas');
-  const bg = backdrop.getContext('2d', { alpha: false });
-  const frame = { scale: 1, x: 0, y: 0 };
-  const loopPath = new Path2D();
-  for (let i = 0; i < LOOP.count; i += 1) {
-    const p = LOOP.points[i];
-    if (i === 0) loopPath.moveTo(p[0], p[1]);
-    else loopPath.lineTo(p[0], p[1]);
-  }
-  loopPath.closePath();
+function card(ctx, x, y, w, h) {
+  roundRect(ctx, x, y, w, h, 10);
+  ctx.fillStyle = PALETTE.hud;
+  ctx.fill();
+}
 
-  function fit() {
-    const ratio = Math.min(2, window.devicePixelRatio || 1);
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    frame.scale = Math.min(width / ARENA.width, height / ARENA.height);
-    frame.x = (width - ARENA.width * frame.scale) / 2;
-    frame.y = (height - ARENA.height * frame.scale) / 2;
-    backdrop.width = width;
-    backdrop.height = height;
-    bg.fillStyle = PAINT.surround;
-    bg.fillRect(0, 0, width, height);
-    bg.setTransform(frame.scale, 0, 0, frame.scale, frame.x, frame.y);
-    paintLawn(bg);
-    paintRoad(bg);
-    paintScenery(bg);
-    const sun = bg.createLinearGradient(0, 0, ARENA.width, ARENA.height);
-    sun.addColorStop(0, 'rgba(255, 190, 96, 0.30)');
-    sun.addColorStop(0.55, 'rgba(255, 175, 96, 0.06)');
-    sun.addColorStop(1, 'rgba(70, 48, 84, 0.18)');
-    bg.fillStyle = sun;
-    bg.fillRect(0, 0, ARENA.width, ARENA.height);
+function drawGrass(ctx) {
+  ctx.fillStyle = PALETTE.grassA;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  // Mown stripes, diagonal across the whole field.
+  ctx.save();
+  ctx.translate(VIEW_W / 2, VIEW_H / 2);
+  ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = PALETTE.grassB;
+  const span = Math.hypot(VIEW_W, VIEW_H);
+  for (let x = -span; x < span; x += 96) {
+    ctx.fillRect(x, -span, 48, span * 2);
   }
+  ctx.restore();
+  // A lighter infield oval, so the loop reads as a circuit in a park.
+  ctx.fillStyle = PALETTE.infield;
+  ctx.beginPath();
+  ctx.ellipse(640, 380, 480, 225, 0, 0, Math.PI * 2);
+  ctx.fill();
+}
 
-  const coarse = window.matchMedia('(pointer: coarse)');
-  const fontCache = new Map();
-  function label(value, x, y, size, color, align, weight) {
-    const key = `${weight || 400}:${size}`;
-    if (!fontCache.has(key)) fontCache.set(key, `${weight || 400} ${size}px ${TYPEFACE}`);
-    ctx.font = fontCache.get(key);
-    ctx.fillStyle = color;
-    ctx.textAlign = align;
-    ctx.fillText(value, x, y);
+function drawScenery(ctx) {
+  // The pond, with a lighter patch where the sun hits it.
+  ctx.fillStyle = PALETTE.pond;
+  ctx.beginPath();
+  ctx.ellipse(POND.x, POND.y, POND.rx, POND.ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = PALETTE.pondHi;
+  ctx.beginPath();
+  ctx.ellipse(POND.x - 18, POND.y - 10, POND.rx * 0.55, POND.ry * 0.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // The sand patch.
+  ctx.fillStyle = PALETTE.sand;
+  ctx.beginPath();
+  ctx.ellipse(SAND.x, SAND.y, SAND.rx, SAND.ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // Trees: a dark ring, a green crown, a lighter crown offset to the sun.
+  for (const [x, y, r] of TREES) {
+    ctx.fillStyle = PALETTE.treeShade;
+    ctx.beginPath();
+    ctx.arc(x, y, r + 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.tree;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.treeHi;
+    ctx.beginPath();
+    ctx.arc(x - r * 0.3, y - r * 0.3, r * 0.55, 0, Math.PI * 2);
+    ctx.fill();
   }
+}
 
-  function paintLawn(c) {
-    c.fillStyle = PAINT.lawnA;
-    c.fillRect(0, 0, ARENA.width, ARENA.height);
-    // Diagonal mowing stripes across the whole field.
-    c.fillStyle = PAINT.lawnB;
-    for (let x = -ARENA.height; x < ARENA.width; x += 96) {
-      c.beginPath();
-      c.moveTo(x, 0);
-      c.lineTo(x + 48, 0);
-      c.lineTo(x + 48 + ARENA.height, ARENA.height);
-      c.lineTo(x + ARENA.height, ARENA.height);
-      c.closePath();
-      c.fill();
-    }
-    // A lighter cut inside the loop, with its pond.
-    c.fillStyle = PAINT.middle;
-    c.beginPath();
-    c.ellipse(640, 390, 330, 150, 0, 0, Math.PI * 2);
-    c.fill();
-    const water = c.createLinearGradient(640, 360, 740, 470);
-    water.addColorStop(0, '#a5dccf');
-    water.addColorStop(0.45, PAINT.water);
-    water.addColorStop(1, '#256378');
-    c.fillStyle = water;
-    c.beginPath();
-    c.ellipse(690, 420, 92, 52, -0.25, 0, Math.PI * 2);
-    c.fill();
-    c.fillStyle = 'rgba(255,255,255,0.18)';
-    c.beginPath();
-    c.ellipse(672, 408, 46, 20, -0.25, 0, Math.PI * 2);
-    c.fill();
-    // A sandy run-off patch in the infield.
-    c.fillStyle = PAINT.beach;
-    c.beginPath();
-    c.ellipse(430, 450, 66, 34, 0.4, 0, Math.PI * 2);
-    c.fill();
+function drawTrack(ctx, track) {
+  const pts = track.samples;
+  const n = pts.length;
+  const trace = () => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i <= n; i += 1) ctx.lineTo(pts[i % n].x, pts[i % n].y);
+    ctx.closePath();
+  };
+
+  // Kerbs: short alternating red and white bites along both edges, drawn
+  // as one wide dashed stroke per colour.
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'butt';
+  for (let colour = 0; colour < 2; colour += 1) {
+    ctx.strokeStyle = colour === 0 ? PALETTE.kerbRed : PALETTE.kerbWhite;
+    ctx.lineWidth = (TRACK_HALF + KERB) * 2;
+    ctx.setLineDash([26, 26]);
+    ctx.lineDashOffset = colour === 0 ? 0 : 26;
+    trace();
+    ctx.stroke();
   }
+  ctx.setLineDash([]);
 
-  function paintRoad(c) {
-    // Kerbs: a pale ring, then red blocks over it.
-    c.lineJoin = 'round';
-    c.lineCap = 'butt';
-    c.strokeStyle = PAINT.kerbPale;
-    c.lineWidth = LOOP.half * 2 + 18;
-    c.stroke(loopPath);
-    c.strokeStyle = PAINT.kerbRed;
-    c.setLineDash([30, 30]);
-    c.stroke(loopPath);
-    c.setLineDash([]);
-    // Tarmac, a darker rim, and a dashed centre line.
-    c.strokeStyle = PAINT.tarmac;
-    c.lineWidth = LOOP.half * 2;
-    c.stroke(loopPath);
-    c.strokeStyle = PAINT.tarmacRim;
-    c.lineWidth = 4;
-    c.stroke(loopPath);
-    c.strokeStyle = PAINT.centreLine;
-    c.lineWidth = 3;
-    c.setLineDash([22, 26]);
-    c.stroke(loopPath);
-    c.setLineDash([]);
-    paintStartLine(c);
-  }
+  // Asphalt with a darker edge, then the dashed centre line.
+  ctx.strokeStyle = PALETTE.asphaltEdge;
+  ctx.lineWidth = TRACK_HALF * 2 + 3;
+  trace();
+  ctx.stroke();
+  ctx.strokeStyle = PALETTE.asphalt;
+  ctx.lineWidth = TRACK_HALF * 2;
+  trace();
+  ctx.stroke();
+  ctx.strokeStyle = PALETTE.centreLine;
+  ctx.lineWidth = 3;
+  ctx.setLineDash([20, 24]);
+  trace();
+  ctx.stroke();
+  ctx.setLineDash([]);
 
-  function paintStartLine(c) {
-    const p = LOOP.points[0];
-    const heading = sampleHeading(0);
-    const cell = 9;
-    const cols = Math.floor((LOOP.half * 2) / cell);
-    c.save();
-    c.translate(p[0], p[1]);
-    c.rotate(heading);
-    for (let row = 0; row < 2; row += 1) {
-      for (let col = 0; col < cols; col += 1) {
-        c.fillStyle = (row + col) % 2 === 0 ? '#111111' : '#ffffff';
-        c.fillRect(-cell + row * cell, -cols * cell / 2 + col * cell, cell, cell);
-      }
-    }
-    c.restore();
-  }
-
-  function paintScenery(c) {
-    // The stand in the infield, clear of the road: roof, rows, and a crowd of dots.
-    c.fillStyle = PAINT.standTop;
-    softRect(c, 560, 200, 220, 34, 6);
-    c.fill();
-    c.fillStyle = PAINT.stand;
-    softRect(c, 566, 208, 208, 22, 4);
-    c.fill();
-    const crowd = ['#ffd32a', '#ff6b81', '#7ed6ff', '#ffffff', '#2fd47a'];
-    for (let i = 0; i < 28; i += 1) {
-      c.fillStyle = crowd[i % crowd.length];
-      c.fillRect(572 + (i % 14) * 14.5, 214 + Math.floor(i / 14) * 11, 9, 8);
-    }
-    // Trees: a soft shadow, a dark rim, a lighter crown.
-    for (const tree of SCENERY.trees) {
-      c.fillStyle = 'rgba(30, 49, 29, 0.22)';
-      c.beginPath();
-      c.ellipse(tree.x + tree.r * 0.75, tree.y + tree.r * 0.5, tree.r * 1.6, tree.r * 0.85, 0.48, 0, Math.PI * 2);
-      c.fill();
-      c.fillStyle = PAINT.leafDeep;
-      c.beginPath();
-      c.arc(tree.x, tree.y, tree.r, 0, Math.PI * 2);
-      c.fill();
-      const crown = c.createRadialGradient(tree.x - 5, tree.y - 6, 1, tree.x, tree.y, tree.r);
-      crown.addColorStop(0, '#93ba66');
-      crown.addColorStop(0.65, PAINT.leaf);
-      crown.addColorStop(1, PAINT.leafDeep);
-      c.fillStyle = crown;
-      c.beginPath();
-      c.arc(tree.x - 2, tree.y - 2, tree.r * 0.72, 0, Math.PI * 2);
-      c.fill();
+  // The chequered start/finish band across the loop at sample 0.
+  const s0 = pts[0];
+  const tx = Math.cos(s0.angle);
+  const ty = Math.sin(s0.angle);
+  const nx = -ty;
+  const ny = tx;
+  const cell = (TRACK_HALF * 2) / 10;
+  for (let row = -5; row < 5; row += 1) {
+    for (let col = 0; col < 2; col += 1) {
+      const cx = s0.x + nx * (row * cell + cell / 2) + tx * (col * 9 - 9);
+      const cy = s0.y + ny * (row * cell + cell / 2) + ty * (col * 9 - 9);
+      ctx.fillStyle = (row + col) % 2 === 0 ? '#111111' : '#f5f2e8';
+      ctx.fillRect(cx - cell / 2, cy - 4.5, cell, 9);
     }
   }
+}
 
-  function paintCar(car) {
-    const half = HANDLING.length / 2;
-    const wide = HANDLING.width / 2;
+function drawStand(ctx) {
+  // The grandstand: a purple block with a roof and a crowd of dots.
+  roundRect(ctx, STAND.x, STAND.y, STAND.w, STAND.h, 6);
+  ctx.fillStyle = PALETTE.stand;
+  ctx.fill();
+  ctx.fillStyle = PALETTE.standRoof;
+  ctx.fillRect(STAND.x, STAND.y, STAND.w, 7);
+  for (let row = 0; row < 2; row += 1) {
+    for (let col = 0; col < 18; col += 1) {
+      const x = STAND.x + 8 + col * 8.6;
+      const y = STAND.y + 13 + row * 8;
+      ctx.fillStyle = PALETTE.crowd[(row * 18 + col * 5) % PALETTE.crowd.length];
+      ctx.beginPath();
+      ctx.arc(x, y, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawCars(ctx, race) {
+  for (const car of race.cars) {
     ctx.save();
     ctx.translate(car.x, car.y);
-    // Drop shadow.
-    ctx.fillStyle = 'rgba(0,0,0,0.30)';
-    ctx.beginPath();
-    ctx.ellipse(3, 5, half + 2, wide + 3, car.heading, 0, Math.PI * 2);
-    ctx.fill();
     ctx.rotate(car.heading);
-    // Skid streaks in a hard turn; grass throws a wider dust wake.
-    const load = Math.min(1, Math.abs(car.speed * car.steerSeen) / HANDLING.topSpeed);
-    if (car.speed > 75 && (load > 0.2 || car.offRoad)) {
-      const trail = car.offRoad ? 24 : 8 + load * 30;
-      ctx.strokeStyle = car.offRoad ? 'rgba(231,204,143,0.6)' : 'rgba(15,19,26,0.45)';
-      ctx.lineWidth = car.offRoad ? 4 : 2;
+    // Wheels, then the body, so the body overlaps their inner edges.
+    ctx.fillStyle = '#181818';
+    for (const [wx, wy] of [[-8, -8], [8, -8], [-8, 8], [8, 8]]) {
+      ctx.fillRect(wx - 3, wy - 2, 6, 4);
+    }
+    roundRect(ctx, -CAR_LENGTH / 2, -CAR_WIDTH / 2, CAR_LENGTH, CAR_WIDTH, 5);
+    ctx.fillStyle = car.driver.body;
+    ctx.fill();
+    ctx.strokeStyle = car.driver.trim;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    // Nose stripe and windshield.
+    ctx.fillStyle = car.driver.trim;
+    ctx.fillRect(CAR_LENGTH / 2 - 6, -CAR_WIDTH / 2 + 2, 4, CAR_WIDTH - 4);
+    ctx.fillStyle = '#20242c';
+    ctx.fillRect(-2, -CAR_WIDTH / 2 + 2, 7, CAR_WIDTH - 4);
+    // The number, readable from above.
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(car.driver.number), -6, 0.5);
+    ctx.restore();
+    // The player's marker, floating above the car.
+    if (car.driver.player) {
+      ctx.fillStyle = PALETTE.accent;
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText('YOU', car.x, car.y - 20);
       ctx.beginPath();
-      for (const side of [-1, 1]) {
-        const y = side * (wide - 1);
-        ctx.moveTo(-half + 4, y);
-        ctx.quadraticCurveTo(-half - trail / 2, y, -half - trail, y + car.steerSeen * trail / 3);
-      }
+      ctx.moveTo(car.x - 5, car.y - 17);
+      ctx.lineTo(car.x + 5, car.y - 17);
+      ctx.lineTo(car.x, car.y - 11);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+}
+
+function drawMinimap(ctx, race) {
+  card(ctx, MINIMAP.x, MINIMAP.y, MINIMAP.w, MINIMAP.h);
+  const pad = 12;
+  const sx = (MINIMAP.w - pad * 2) / VIEW_W;
+  const sy = (MINIMAP.h - pad * 2) / VIEW_H;
+  const scale = Math.min(sx, sy);
+  const ox = MINIMAP.x + pad + ((MINIMAP.w - pad * 2) - VIEW_W * scale) / 2;
+  const oy = MINIMAP.y + pad + ((MINIMAP.h - pad * 2) - VIEW_H * scale) / 2;
+  ctx.strokeStyle = 'rgba(244, 241, 230, 0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  const pts = race.track.samples;
+  ctx.moveTo(ox + pts[0].x * scale, oy + pts[0].y * scale);
+  for (let i = 1; i <= pts.length; i += 1) {
+    const p = pts[i % pts.length];
+    ctx.lineTo(ox + p.x * scale, oy + p.y * scale);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  for (const car of race.cars) {
+    ctx.fillStyle = car.driver.body;
+    ctx.beginPath();
+    ctx.arc(ox + car.x * scale, oy + car.y * scale, car.driver.player ? 4.5 : 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    if (car.driver.player) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
       ctx.stroke();
     }
-    // Wheels: the front pair turns a little with the steering.
-    ctx.fillStyle = '#141414';
-    const steer = car.steerSeen * 0.35;
-    for (const [wx, wy, front] of [[half - 8, -wide - 2, true], [half - 8, wide - 4, true], [-half + 10, -wide - 2, false], [-half + 10, wide - 4, false]]) {
-      ctx.save();
-      ctx.translate(wx, wy);
-      if (front) ctx.rotate(steer);
-      ctx.fillRect(-7, -3, 14, 6);
-      ctx.restore();
-    }
-    // Body, nose, cockpit, rear wing and stripe.
-    ctx.fillStyle = car.driver.shade;
-    softRect(ctx, -half, -wide, HANDLING.length, HANDLING.width, 6);
-    ctx.fill();
-    ctx.fillStyle = car.driver.paint;
-    softRect(ctx, -half + 2, -wide + 2, HANDLING.length - 4, HANDLING.width - 4, 5);
-    ctx.fill();
-    ctx.fillStyle = '#20242c';
-    softRect(ctx, -6, -wide + 5, 16, HANDLING.width - 10, 4);
-    ctx.fill();
-    ctx.fillStyle = car.driver.shade;
-    ctx.fillRect(-half - 2, -wide + 1, 5, HANDLING.width - 2);
-    ctx.fillStyle = 'rgba(255,255,255,0.85)';
-    ctx.fillRect(-2, -wide + 2, 4, HANDLING.width - 4);
-    label(String(car.driver.plate), 2, 5, 12, '#ffffff', 'center', 800);
-    ctx.restore();
   }
+}
 
-  // A gold marker over the player's car, so it is easy to follow. Painted
-  // after the HUD and cards, so a panel never hides it.
-  function paintPlayerMarker(car) {
-    ctx.fillStyle = PAINT.medal;
-    ctx.beginPath();
-    ctx.moveTo(car.x, car.y - 30);
-    ctx.lineTo(car.x - 8, car.y - 42);
-    ctx.lineTo(car.x + 8, car.y - 42);
-    ctx.closePath();
-    ctx.fill();
-    label('YOU', car.x, car.y - 46, 13, PAINT.medal, 'center', 800);
+function drawHud(ctx, race) {
+  const me = race.player();
+  const lap = Math.max(1, Math.min(LAPS, me.lap || 1));
+  const lapTime = me.finished
+    ? me.lapTimes[me.lapTimes.length - 1]
+    : race.race.time - me.lapStart;
+  ctx.textBaseline = 'alphabetic';
+
+  // Top left: lap and place.
+  card(ctx, 16, 14, 196, 66);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = 'bold 26px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`LAP ${lap}/${LAPS}`, 30, 42);
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 20px system-ui, sans-serif';
+  ctx.fillText(`POS ${fmtPlace(me.place)}`, 30, 68);
+
+  // Top centre: speed.
+  card(ctx, 515, 14, 250, 66);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = 'bold 40px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(String(Math.round(Math.abs(me.speed) * KMH)), 640, 56);
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(244, 241, 230, 0.75)';
+  ctx.fillText('km/h', 640, 74);
+
+  // Top right: the clocks.
+  card(ctx, 1068, 14, 196, 66);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = 'bold 17px system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`TIME ${fmtTime(race.race.time)}`, 1250, 36);
+  ctx.fillText(`LAP ${fmtTime(lapTime)}`, 1250, 58);
+  ctx.fillText(`BEST ${fmtTime(me.bestLap)}`, 1250, 78);
+
+  drawMinimap(ctx, race);
+
+  // Bottom left: the keys, out of the way of the road.
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('\u2191 accelerate   \u2193 brake   \u2190 \u2192 steer   P pause   R restart', 16, 704);
+}
+
+function drawTitle(ctx, best) {
+  card(ctx, 360, 235, 560, 205);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 46px system-ui, sans-serif';
+  ctx.fillText('SUNSET GRAND PRIX', 640, 292);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = '20px system-ui, sans-serif';
+  ctx.fillText('3 laps \u00b7 4 cars \u00b7 first across the line wins', 640, 328);
+  ctx.fillText('\u2190 \u2192 steer    \u2191 accelerate    \u2193 brake', 640, 360);
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 21px system-ui, sans-serif';
+  ctx.fillText('Press Space or click to start', 640, 398);
+  if (best) {
+    ctx.fillStyle = 'rgba(244, 241, 230, 0.8)';
+    ctx.font = '16px system-ui, sans-serif';
+    ctx.fillText(best, 640, 426);
   }
+}
 
-  function glassPanel(x, y, w, h, rim) {
-    ctx.fillStyle = PAINT.glass;
-    softRect(ctx, x, y, w, h, 10);
-    ctx.fill();
-    ctx.strokeStyle = rim || PAINT.glassRim;
-    ctx.lineWidth = 1;
-    ctx.stroke();
+function drawResults(ctx, race) {
+  const me = race.player();
+  card(ctx, 360, 165, 560, 320);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 40px system-ui, sans-serif';
+  ctx.fillText(`FINISH \u2014 ${fmtPlace(me.place).toUpperCase()} PLACE`, 640, 222);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = '20px system-ui, sans-serif';
+  ctx.fillText(`Total time ${fmtTime(me.finishTime)}    Best lap ${fmtTime(me.bestLap)}`, 640, 258);
+  const names = [...race.cars].sort((a, b) => (a.finishTime ?? Infinity) - (b.finishTime ?? Infinity));
+  names.forEach((car, i) => {
+    const y = 296 + i * 30;
+    ctx.fillStyle = car.driver.player ? PALETTE.accent : PALETTE.hudText;
+    ctx.font = 'bold 19px system-ui, sans-serif';
+    const time = car.finishTime === null ? 'racing\u2026' : fmtTime(car.finishTime);
+    ctx.fillText(`${fmtPlace(i + 1)}  ${car.driver.name}  ${time}`, 640, y);
+  });
+  ctx.fillStyle = PALETTE.accent;
+  ctx.font = 'bold 20px system-ui, sans-serif';
+  ctx.fillText('Press Space or click to race again', 640, 448);
+  if (race.newBest) {
+    ctx.fillStyle = '#7ce38b';
+    ctx.font = 'bold 18px system-ui, sans-serif';
+    ctx.fillText('\u2605 New best!', 640, 472);
   }
+}
 
-  function paintHud(race, view) {
-    const player = race.player;
-    ctx.textBaseline = 'alphabetic';
-    // Lap and place, top left.
-    glassPanel(16, 14, 210, 86);
-    label(`LAP ${Math.min(player.lap, TOTAL_LAPS)}/${TOTAL_LAPS}`, 32, 48, 30, PAINT.ink, 'left', 800);
-    label(`POS ${PLACE_WORDS[player.place - 1] || player.place}`, 32, 84, 24, PAINT.medal, 'left', 700);
-    // Speed, top centre.
-    glassPanel(ARENA.width / 2 - 105, 14, 210, 86);
-    const speed = player.done ? player.doneSpeed : player.speed;
-    label(`${Math.round(Math.abs(speed) * 0.9)}`, ARENA.width / 2, 66, 52, PAINT.ink, 'center', 800);
-    label('km/h', ARENA.width / 2, 90, 16, PAINT.softInk, 'center', 600);
-    // Clocks, top right.
-    glassPanel(ARENA.width - 226, 14, 210, 86);
-    const raceTime = player.done ? player.doneAt : race.clock;
-    label(`TIME ${clockText(raceTime)}`, ARENA.width - 32, 44, 20, PAINT.ink, 'right', 700);
-    label(`LAP ${clockText(raceTime - player.lapBegan)}`, ARENA.width - 32, 70, 20, PAINT.ink, 'right', 600);
-    label(`BEST ${clockText(player.quickestLap)}`, ARENA.width - 32, 92, 20, PAINT.softInk, 'right', 600);
-    // Minimap: a board on the infield, where it never covers the road.
-    // (Not on the results screen: the results panel sits over this spot.)
-    if (view !== VIEW_RESULTS) {
-      const mw = 180;
-      const mh = 112;
-      const mx = 420;
-      const my = 250;
-      glassPanel(mx, my, mw, mh, PAINT.medal);
-      const scale = Math.min((mw - 24) / ARENA.width, (mh - 24) / ARENA.height);
-      const ox = mx + (mw - ARENA.width * scale) / 2;
-      const oy = my + (mh - ARENA.height * scale) / 2;
-      ctx.save();
-      ctx.translate(ox, oy);
-      ctx.scale(scale, scale);
-      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-      ctx.lineWidth = 3 / scale;
-      ctx.stroke(loopPath);
-      ctx.restore();
-      for (const car of race.cars) {
-        ctx.fillStyle = car.driver.paint;
-        ctx.beginPath();
-        ctx.arc(ox + car.x * scale, oy + car.y * scale, car === player ? 6 : 4.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-    // Keys hint, bottom left.
-    if (!coarse.matches && view === VIEW_RACE) label('↑ accelerate   ↓ brake   ← → steer   P pause', 20, ARENA.height - 22, 16, 'rgba(255,255,255,0.75)', 'left', 600);
+function drawCountdown(ctx, race) {
+  if (race.phase !== 'countdown') return;
+  const n = Math.ceil(race.countdown);
+  if (n <= 0) return;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(8, 24, 14, 0.55)';
+  ctx.beginPath();
+  ctx.arc(640, 330, 62, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = n === 1 ? '#7ce38b' : PALETTE.accent;
+  ctx.font = 'bold 84px system-ui, sans-serif';
+  ctx.fillText(String(n), 640, 358);
+}
+
+function drawGo(ctx, race) {
+  if (race.phase !== 'racing' || race.race.time > 0.7) return;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#7ce38b';
+  ctx.font = 'bold 84px system-ui, sans-serif';
+  ctx.fillText('GO!', 640, 358);
+}
+
+function drawPaused(ctx) {
+  card(ctx, 490, 300, 300, 110);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = 'bold 34px system-ui, sans-serif';
+  ctx.fillText('PAUSED', 640, 348);
+  ctx.font = '17px system-ui, sans-serif';
+  ctx.fillText('Press P to resume', 640, 380);
+}
+
+// The static layer: grass, scenery, loop and stand, painted once per track.
+let staticLayer = null;
+let staticFor = null;
+
+function buildStaticLayer(track) {
+  const layer = document.createElement('canvas');
+  layer.width = VIEW_W;
+  layer.height = VIEW_H;
+  const g = layer.getContext('2d');
+  drawGrass(g);
+  drawScenery(g);
+  drawTrack(g, track);
+  drawStand(g);
+  return layer;
+}
+
+export function drawRace(ctx, race, view, best) {
+  // The grass, the scenery and the loop never change, so they are painted
+  // once onto an offscreen layer and blitted each frame; only the cars and
+  // the interface are drawn live. Same picture, a fraction of the work.
+  if (staticFor !== race.track) {
+    staticLayer = buildStaticLayer(race.track);
+    staticFor = race.track;
   }
-
-  function centreCard(title, lines, prompt, accent) {
-    const width = 620;
-    const height = 150 + lines.length * 36;
-    const x = (ARENA.width - width) / 2;
-    const y = (ARENA.height - height) / 2;
-    ctx.fillStyle = PAINT.glass;
-    softRect(ctx, x, y, width, height, 14);
-    ctx.fill();
-    ctx.strokeStyle = PAINT.glassRim;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.textBaseline = 'alphabetic';
-    label(title, ARENA.width / 2, y + 74, 52, accent || PAINT.ink, 'center', 800);
-    for (let index = 0; index < lines.length; index += 1) {
-      label(lines[index], ARENA.width / 2, y + 122 + index * 36, 22, PAINT.softInk, 'center', 600);
-    }
-    label(prompt, ARENA.width / 2, y + height - 34, 22, PAINT.medal, 'center', 700);
+  ctx.drawImage(staticLayer, 0, 0);
+  drawCars(ctx, race);
+  if (view === VIEW_RACE) {
+    drawHud(ctx, race);
+    drawCountdown(ctx, race);
+    drawGo(ctx, race);
+  } else if (view === VIEW_TITLE) {
+    drawTitle(ctx, best);
+  } else if (view === VIEW_RESULTS) {
+    drawResults(ctx, race);
   }
-
-  // One frame: the circuit, then the HUD or a card for the screen the game is on.
-  function paint(race, view, best, extra) {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(backdrop, 0, 0);
-    ctx.setTransform(frame.scale, 0, 0, frame.scale, frame.x, frame.y);
-    for (const car of race.cars) paintCar(car);
-    if (view === VIEW_TITLE) {
-      const lines = [
-        '3 laps · 4 cars · first across the line wins',
-        coarse.matches ? 'Use the on-screen arrows, gas and brake.' : '← → steer   ·   ↑ accelerate   ·   ↓ brake',
-      ];
-      if (best) lines.push(`Best result: ${best}`);
-      centreCard('SUNSET GRAND PRIX', lines, coarse.matches ? 'Tap to start' : 'Press Space or click to start', PAINT.medal);
-    } else {
-      paintHud(race, view);
-      if (view === VIEW_LIGHTS) {
-        const count = extra && extra.count !== undefined ? extra.count : 3;
-        label(count === 0 ? 'GO!' : String(count), ARENA.width / 2, ARENA.height / 2 + 40, 150, count === 0 ? PAINT.go : PAINT.medal, 'center', 800);
-      } else if (view === VIEW_PAUSED) {
-        centreCard('PAUSED', ['The race will wait for you.'], coarse.matches ? 'Tap to resume' : 'Press P to resume');
-      } else if (view === VIEW_RESULTS) {
-        const player = race.player;
-        const rows = [...race.cars]
-          .sort((a, b) => a.place - b.place)
-          .map((car) => `${PLACE_WORDS[car.place - 1]}  ${car.driver.tag}   ${car.done ? clockText(car.doneAt) : 'still racing'}`);
-        const lines = [
-          `Total time ${clockText(player.doneAt)}   Best lap ${clockText(player.quickestLap)}`,
-          '',
-          ...rows,
-        ];
-        centreCard(`FINISH — ${PLACE_WORDS[player.place - 1].toUpperCase()} PLACE`, lines, coarse.matches ? 'Tap to race again' : 'Press Space or click to race again', player.place === 1 ? PAINT.medal : PAINT.ink);
-      }
-    }
-    paintPlayerMarker(race.player);
-  }
-
-  fit();
-  window.addEventListener('resize', fit);
-  return { draw: paint };
+  if (race.paused) drawPaused(ctx);
 }

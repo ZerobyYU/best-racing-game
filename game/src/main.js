@@ -1,203 +1,202 @@
-// Boot and the one loop: the controls are read every frame, the race moves in
-// fixed 1/60 s ticks (several in a slow frame, none in a fast one), and the
-// painter draws what is there. The game walks five screens: title, lights,
-// race, paused and results.
+// Boot, the fixed-tick loop, the screens, the sounds.
 //
-// ?seed=N fixes the race. ?shot=start|play|duel|end (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_SLOT, LIGHTS, TICK, TOTAL_LAPS } from './config.js';
-import { makeDice } from './random.js';
-import { FLAG_DONE, FLAG_LAP, makeRace } from './world.js';
-import { PRESS_PAUSE, PRESS_START, makeControls } from './input.js';
-import { VIEW_LIGHTS, VIEW_PAUSED, VIEW_RACE, VIEW_RESULTS, VIEW_TITLE, makePainter } from './render.js';
+// The game has four screens — title, countdown, race, results — and one loop
+// that steps the race at 60 Hz and paints whatever screen is showing. With
+// `?shot=` in the address the game instead stages one screenshot scene from
+// the real race, paints it once, and stops.
+
+import { TICK, VIEW_W, VIEW_H } from './config.js';
+import { makeRace } from './world.js';
+import { drawRace, fmtPlace, fmtTime, VIEW_TITLE, VIEW_RACE, VIEW_RESULTS } from './render.js';
+import { makeControls, PRESS_START, PRESS_PAUSE } from './input.js';
 import { stageScene } from './shots.js';
 
-// The longest frame the loop catches up on; a longer stall (a hidden tab) is
-// dropped, not replayed.
-const LONGEST_FRAME = 0.25;
-
-const PLACE_WORDS = ['1st', '2nd', '3rd', '4th'];
-
-const query = new URLSearchParams(window.location.search);
-const shot = query.get('shot');
-const seedText = Number.parseInt(query.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedText) ? seedText : Math.floor(Math.random() * 4294967296);
-
 const canvas = document.getElementById('game');
-const statusLine = document.getElementById('status');
-const world = makeRace(makeDice(seed));
-const painter = makePainter(canvas);
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const controlsEl = document.getElementById('controls');
+const params = new URLSearchParams(location.search);
+const seed = Number(params.get('seed') || (Math.random() * 1e9) | 0);
+const race = makeRace(seed);
+const controls = makeControls(canvas);
 
+// A hook for automated playtests: the live race object, nothing more.
+window.__race = race;
+
+if (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window) {
+  controlsEl.hidden = false;
+}
+
+// --- sounds -----------------------------------------------------------------
+// Small WebAudio beeps, made only after a gesture so the browser allows
+// them. Silence is always an acceptable fallback.
+let audio = null;
+function beep(freq, dur, when = 0) {
+  try {
+    audio ??= new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') void audio.resume();
+    const t = audio.currentTime + when;
+    const osc = audio.createOscillator();
+    const gain = audio.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, t);
+    gain.gain.setValueAtTime(0.12, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain).connect(audio.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  } catch {
+    // No sound, no problem.
+  }
+}
+
+// --- best result ------------------------------------------------------------
+// Kept between visits, judged by place first and time second.
+const BEST_KEY = 'sunset-grand-prix-best-v1';
 function loadBest() {
   try {
-    return window.localStorage.getItem(BEST_SLOT) ?? '';
+    return JSON.parse(localStorage.getItem(BEST_KEY) ?? 'null');
   } catch {
-    return '';
+    return null;
   }
 }
-
-function storeBest(value) {
+function saveBest(place, time) {
   try {
-    window.localStorage.setItem(BEST_SLOT, value);
+    localStorage.setItem(BEST_KEY, JSON.stringify({ place, time }));
   } catch {
-    // Storage can be off (private windows): the best result then lasts this visit only.
+    // Private mode or no storage: the race still counts.
+  }
+}
+function bestLine(best) {
+  return best ? `Best: ${fmtPlace(best.place)} \u2014 ${fmtTime(best.time)}` : '';
+}
+
+// --- screens ----------------------------------------------------------------
+let view = VIEW_TITLE;
+let best = loadBest();
+let lastCount = -1;
+let paused = false;
+let finishAnnounced = false;
+
+function announce(text) {
+  statusEl.textContent = text;
+}
+
+function startRace() {
+  race.reset();
+  view = VIEW_RACE;
+  lastCount = -1;
+  finishAnnounced = false;
+  paused = false;
+  race.paused = false;
+  announce('Race started. Three laps, four cars.');
+}
+
+function recordBest() {
+  const me = race.player();
+  if (me.finishTime === null) return;
+  if (!best || me.place < best.place || (me.place === best.place && me.finishTime < best.time)) {
+    best = { place: me.place, time: me.finishTime };
+    saveBest(best.place, best.time);
+    race.newBest = true;
   }
 }
 
-// Small beeps from the Web Audio API: no audio files, nothing fetched.
-let audioCtx = null;
-function beep(freq, delay, length) {
-  try {
-    if (audioCtx === null) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') void audioCtx.resume();
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.frequency.value = freq;
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    const start = audioCtx.currentTime + delay;
-    gain.gain.setValueAtTime(0.0001, start);
-    gain.gain.exponentialRampToValueAtTime(0.12, start + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + length);
-    osc.start(start);
-    osc.stop(start + length + 0.05);
-  } catch {
-    // No audio on this browser: the race goes on silently.
+function handlePresses() {
+  const presses = controls.takePresses();
+  if (presses & PRESS_PAUSE) {
+    if (view === VIEW_RACE || view === VIEW_RESULTS) {
+      paused = !paused;
+      race.paused = paused;
+      announce(paused ? 'Paused. Press P to resume.' : 'Resumed.');
+    }
+  }
+  if (presses & PRESS_START) {
+    if (view === VIEW_TITLE) startRace();
+    else if (view === VIEW_RESULTS && race.race.allDone) startRace();
   }
 }
 
-function runScene(name) {
-  const scene = stageScene(name, world);
-  let painted = 0;
-  function paint() {
-    painter.draw(world.race, scene.view, scene.best, {});
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+// R restarts the race at once, from any screen while racing.
+window.addEventListener('keydown', (event) => {
+  if (event.code === 'KeyR' && !event.repeat && view !== VIEW_TITLE) startRace();
+});
+
+function tick() {
+  if (view === VIEW_TITLE) {
+    // The demo race circulates behind the card.
+    race.step(TICK, null, false, true);
+    return;
   }
-  requestAnimationFrame(paint);
+  if (view === VIEW_RACE) {
+    race.step(TICK, controls, race.race.playerFinished, false);
+    if (race.phase === 'countdown') {
+      const c = Math.ceil(race.countdown);
+      if (c !== lastCount && c > 0) {
+        lastCount = c;
+        beep(440, 0.18);
+      }
+    } else if (lastCount !== 0) {
+      lastCount = 0;
+      beep(880, 0.5);
+    }
+    if (race.race.playerFinished && !finishAnnounced) {
+      finishAnnounced = true;
+      beep(660, 0.15);
+      beep(880, 0.3, 0.16);
+      view = VIEW_RESULTS;
+      recordBest();
+      announce(`Finished ${fmtPlace(race.player().place)}. Press Space to race again.`);
+    }
+    return;
+  }
+  if (view === VIEW_RESULTS && !race.race.allDone) {
+    // Rivals still racing: their rows fill in live on the card.
+    race.step(TICK, null, true, false);
+  }
 }
 
-function runGame() {
-  const controls = makeControls(canvas);
-  let view = VIEW_TITLE;
-  let resumeView = VIEW_RACE;
-  let best = loadBest();
-  let owed = 0;
+// Fit the 1280x720 scene into the window, letterboxed, at device pixels.
+function sizeCanvas() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = Math.round(window.innerWidth * dpr);
+  const h = Math.round(window.innerHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const s = Math.min(w / VIEW_W, h / VIEW_H);
+  ctx.setTransform(s, 0, 0, s, (w - VIEW_W * s) / 2, (h - VIEW_H * s) / 2);
+}
+
+// --- boot -------------------------------------------------------------------
+if (params.has('shot')) {
+  // One staged frame for the screenshots, then stop.
+  const staged = stageScene(params.get('shot') ?? 'start', race);
+  sizeCanvas();
+  drawRace(ctx, race, staged.view, bestLine(best));
+  announce('Sunset Grand Prix screenshot scene.');
+} else {
   let last = performance.now();
-  let lightsLeft = LIGHTS;
-  let lastLight = LIGHTS + 1;
-
-  // Screen readers (and anyone watching the page's text) hear the screen
-  // changes and each lap.
-  function announce(message) {
-    document.getElementById('controls').hidden = view !== VIEW_RACE;
-    statusLine.textContent = message;
-  }
-
-  function beginRace() {
-    world.reset();
-    owed = 0;
-    lightsLeft = LIGHTS;
-    lastLight = LIGHTS + 1;
-    view = VIEW_LIGHTS;
-    announce('Get ready. 3, 2, 1, go.');
-  }
-
-  function finishRace() {
-    view = VIEW_RESULTS;
-    const player = world.race.player;
-    const result = `${PLACE_WORDS[player.place - 1]} place · ${player.doneAt.toFixed(2)}s`;
-    const previous = /^(\d+)(?:st|nd|rd|th) place · (\d+(?:\.\d+)?)s$/.exec(best);
-    if (!previous || player.place < Number(previous[1]) ||
-        (player.place === Number(previous[1]) && Number(player.doneAt.toFixed(2)) < Number(previous[2]))) {
-      best = result;
-      storeBest(best);
-    }
-    beep(523, 0, 0.16);
-    beep(659, 0.16, 0.16);
-    beep(784, 0.32, 0.3);
-    announce(`Finished ${PLACE_WORDS[player.place - 1]} in ${player.doneAt.toFixed(2)} seconds.`);
-  }
-
-  function pauseRace() {
-    resumeView = view;
-    view = VIEW_PAUSED;
-    owed = 0;
-    controls.release();
-    announce('Paused.');
-  }
-
-  function handlePresses() {
-    const presses = controls.takePresses();
-    if (presses & PRESS_START && (view === VIEW_TITLE || view === VIEW_RESULTS)) {
-      beginRace();
-    } else if (presses & PRESS_PAUSE && (view === VIEW_RACE || view === VIEW_LIGHTS)) {
-      pauseRace();
-    } else if (presses & (PRESS_PAUSE | PRESS_START) && view === VIEW_PAUSED) {
-      view = resumeView;
-      owed = 0;
-      controls.release();
-      announce(view === VIEW_LIGHTS ? 'Get ready.' : 'Racing.');
-    }
-  }
-
-  function tick() {
-    if (view === VIEW_TITLE) {
-      world.step(TICK, null, false, true);
-      return;
-    }
-    if (view === VIEW_LIGHTS) {
-      const count = Math.ceil(lightsLeft);
-      if (count !== lastLight) {
-        lastLight = count;
-        beep(440, 0, 0.12);
-      }
-      lightsLeft -= TICK;
-      if (lightsLeft < TICK / 2) {
-        view = VIEW_RACE;
-        beep(880, 0, 0.2);
-        announce('Go!');
-      }
-      return;
-    }
-    if (view === VIEW_RESULTS) {
-      world.step(TICK, null, true, false);
-      return;
-    }
-    const drive = { steer: controls.steer(), throttle: controls.pedal() };
-    const flags = world.step(TICK, drive, true, false);
-    if (flags & FLAG_LAP) announce(`Lap ${world.race.player.lap} of ${TOTAL_LAPS}.`);
-    if (flags & FLAG_DONE) finishRace();
-  }
-
-  function frame(now) {
+  let acc = 0;
+  announce('Sunset Grand Prix. Press Space or click to start.');
+  const frame = (now) => {
     requestAnimationFrame(frame);
-    owed += Math.min((now - last) / 1000, LONGEST_FRAME);
+    const dt = Math.min(0.1, (now - last) / 1000);
     last = now;
     handlePresses();
-    if (document.hidden || view === VIEW_PAUSED || (view === VIEW_RESULTS && world.race.allDone)) {
-      owed = 0;
+    if (!paused) {
+      acc += dt;
+      let guard = 0;
+      while (acc >= TICK && guard < 8) {
+        acc -= TICK;
+        guard += 1;
+        tick();
+      }
+      if (guard >= 8) acc = 0;
     }
-    while (owed >= TICK) {
-      tick();
-      owed -= TICK;
-    }
-    const extra = view === VIEW_LIGHTS ? { count: Math.max(0, Math.ceil(lightsLeft)) } : {};
-    painter.draw(world.race, view, best, extra);
-  }
-
-  // Leaving the tab pauses a running race rather than letting rivals drive unseen.
-  document.addEventListener('visibilitychange', () => {
-    owed = 0;
-    last = performance.now();
-    if (document.hidden && (view === VIEW_RACE || view === VIEW_LIGHTS)) pauseRace();
-  });
-
-  announce('Sunset Grand Prix. Press Space or click to start.');
+    sizeCanvas();
+    drawRace(ctx, race, view, bestLine(best));
+  };
   requestAnimationFrame(frame);
 }
-
-if (shot) runScene(shot);
-else runGame();
